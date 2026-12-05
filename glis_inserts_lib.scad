@@ -2,9 +2,18 @@
 // Library for IKEA GLIS box tray inserts.
 // Include this file in project files to build full tray sets.
 //
+// Slice geometry can be specified two ways:
+//   slices          - equal-depth division of the box into N slices
+//   slice_sizes     - array of per-tray heights. Each entry is either
+//                       v <= 0      -> auto: take remaining height
+//                       0 < v <= 1  -> fraction of total GLIS height
+//                       v > 1       -> absolute mm
+//                     When provided, overrides `slices`. Multiple auto entries
+//                     share the remainder equally. Use one auto entry for
+//                     100 % utilisation when other trays are in mm.
+//
 // Key parameters per tray:
-//   slices          - how many vertical slices to divide the box into
-//   slice_idx       - which slice to render (0-indexed)
+//   slice_idx       - which slice to render (0-indexed into slices/slice_sizes)
 //   x_cuts, y_cuts  - number of divider walls in X and Y
 //   x_off, y_off    - spacing between divider walls (mm)
 //   outer_thickness - inset the outer shell walls by this amount (mm)
@@ -16,31 +25,55 @@
 
 _GLIS_H = 62.9;
 
+// -- Slice size resolution ----------------------------------------------------
+
+function _glis_sum_to(v, n, i = 0, acc = 0) =
+    i >= n ? acc : _glis_sum_to(v, n, i + 1, acc + v[i]);
+
+// Resolve one entry to mm. 0 (or negative) = auto-fill sentinel, deferred.
+function _glis_resolve_one(s) =
+    s <= 0 ? 0 : (s <= 1 ? s * _GLIS_H : s);
+
+// Normalise slice_sizes to absolute mm. Entries <=0 are "auto" placeholders;
+// they share the remaining height (GLIS_H minus fixed entries) equally.
+function _glis_norm_sizes(slice_sizes) =
+    let (
+        n         = len(slice_sizes),
+        fixed     = [for (s = slice_sizes) _glis_resolve_one(s)],
+        used      = _glis_sum_to(fixed, n),
+        auto_cnt  = len([for (s = slice_sizes) if (s <= 0) 1]),
+        remain    = max(_GLIS_H - used, 0),
+        auto_h    = auto_cnt > 0 ? remain / auto_cnt : 0
+    )
+    [for (i = [0:n-1])
+        slice_sizes[i] <= 0 ? auto_h : fixed[i]];
+
+function _glis_resolve_sizes(slices, slice_sizes) =
+    slice_sizes == undef
+        ? [for (i = [0:slices-1]) _GLIS_H / slices]
+        : _glis_norm_sizes(slice_sizes);
+
+function _glis_z0(sizes, idx) = _glis_sum_to(sizes, idx);
+
 // -- Internal helpers ---------------------------------------------------------
 
-module _glis_slicer(slices) {
-    translate([0, 0, (_GLIS_H / 2) / slices])
-        cube([200, 90, _GLIS_H / slices], center = true);
+module _glis_slicer(slice_h, z0) {
+    translate([0, 0, z0 + slice_h / 2])
+        cube([200, 90, slice_h], center = true);
 }
 
-module _glis_selector(slices, slice_idx) {
-    translate([0, 0, slice_idx * (_GLIS_H / slices)])
-        _glis_slicer(slices);
-}
-
-module _glis_remover(slices, slice_idx) {
+module _glis_remover(slice_h, z0) {
     difference() {
         translate([0, 0, _GLIS_H / 2])
             cube([201, 93, _GLIS_H + 0.05], center = true);
-        _glis_selector(slices, slice_idx);
+        _glis_slicer(slice_h, z0);
     }
 }
 
-module _glis_flooring(slices, slice_idx, outer_thickness) {
-    f = slice_idx * (_GLIS_H / slices);
-    if (slice_idx >= 1)
+module _glis_flooring(z0, outer_thickness, is_bottom) {
+    if (!is_bottom)
         intersection() {
-            translate([-100, -45, f]) cube([200, 90, outer_thickness + 1]);
+            translate([-100, -45, z0]) cube([200, 90, outer_thickness + 1]);
             import("scad tools/infill.stl");
         }
 }
@@ -84,14 +117,16 @@ module _glis_cutting(x_cuts, y_cuts, x_off, y_off, wall_t) {
 
 // Render a single GLIS tray insert.
 //
-// fill_level: 0 = no fill, 0 < v <= 1 = fraction of slice height, v > 1 = mm
+// Provide either `slices` (equal split) or `slice_sizes` (per-tray heights,
+// mm > 1 or fraction <= 1). fill_level: 0=off, <=1=fraction of slice, >1=mm.
 //
 // Usage:
 //   glis_tray(slices=3, slice_idx=0, x_cuts=2, y_cuts=1);
-//   glis_tray(slices=3, slice_idx=0, fill_level=0.5);         // 50% fill
+//   glis_tray(slice_sizes=[20, 15, 0.4], slice_idx=2);  // 20mm, 15mm, 40%
 module glis_tray(
     slices          = 3,
     slice_idx       = 0,
+    slice_sizes     = undef,
     x_cuts          = 0,
     y_cuts          = 0,
     x_off           = 30,
@@ -103,11 +138,15 @@ module glis_tray(
     stack_lip_h     = 1.0,
     stack_chamfer   = 0.4
 ) {
-    assert(slice_idx >= 0 && slice_idx < slices,
-        str("slice_idx ", slice_idx, " out of range for slices=", slices));
+    sizes = _glis_resolve_sizes(slices, slice_sizes);
+    n     = len(sizes);
+    assert(slice_idx >= 0 && slice_idx < n,
+        str("slice_idx ", slice_idx, " out of range for ", n, " slices"));
 
-    slice_h = _GLIS_H / slices;
-    z0      = slice_idx * slice_h;
+    slice_h = sizes[slice_idx];
+    z0      = _glis_z0(sizes, slice_idx);
+    z_top   = z0 + slice_h;
+    is_top  = slice_idx == n - 1;
     fill_h  = fill_level <= 0 ? 0
             : fill_level <= 1 ? fill_level * slice_h
             : fill_level;
@@ -115,25 +154,20 @@ module glis_tray(
     difference() {
         import("scad tools/main.stl");
         _glis_outer_shell(outer_thickness);
-        _glis_remover(slices, slice_idx);
+        _glis_remover(slice_h, z0);
         // Funnel the inside top rim so the next tray's lip self-centres.
         // Skip on the topmost slice (nothing stacks above it).
-        if (slice_idx < slices - 1 && stack_lip_h > 0 && stack_chamfer > 0)
-            glis_stack_chamfer(
-                slices         = slices,
-                slice_idx      = slice_idx,
-                wall_thickness = wall_thickness,
-                chamfer        = stack_chamfer
-            );
+        if (!is_top && stack_lip_h > 0 && stack_chamfer > 0)
+            _glis_stack_chamfer_at(z_top, wall_thickness, stack_chamfer);
     }
 
-    _glis_flooring(slices, slice_idx, outer_thickness);
+    _glis_flooring(z0, outer_thickness, slice_idx == 0);
 
     intersection() {
         _glis_cutting(x_cuts, y_cuts, x_off, y_off, wall_thickness);
         difference() {
             import("scad tools/infill.stl");
-            _glis_remover(slices, slice_idx);
+            _glis_remover(slice_h, z0);
         }
     }
 
@@ -144,87 +178,80 @@ module glis_tray(
         }
 
     if (slice_idx > 0 && stack_lip_h > 0)
-        glis_stack_lip(
-            slices         = slices,
-            slice_idx      = slice_idx,
-            wall_thickness = wall_thickness,
-            height         = stack_lip_h,
-            chamfer        = stack_chamfer
-        );
+        _glis_stack_lip_at(z0, wall_thickness, stack_lip_h, stack_chamfer);
 
     if (show_glis)
         color("GhostWhite", 0.5) import("scad tools/preview.stl");
 }
 
 // Downward-protruding stacking lip for a tray. Sized to the GLIS cross-section
-// at the slice base and inset in X/Y by wall_thickness so the lip drops into
-// the top opening of the tray below when stacked outside the box.
+// at the slice base and inset in X/Y by `inset` mm on each side so the lip
+// drops into the top opening of the tray below when stacked outside the box.
 //
-// Reuses the per-mm taper rates from _glis_outer_shell:
-//   X: 0.026 / 2 = 0.013 per mm
-//   Y: 0.0462 / 2 = 0.0231 per mm
-// Inset on each side = wall_thickness, so total scale reduction = 2*wall_t*rate.
-// Thin XY cross-section of the GLIS infill at z_ref, scaled around origin to
-// inset by `inset` mm on each side. Used by lip / chamfer builders below.
+// Uses projection(cut=true) for a true 2D slice at z_ref, then offset(delta=-inset)
+// to inset horizontally by a literal mm distance. Previous scale-based math
+// treated `inset` as a Z taper distance and produced ~3mm of horizontal inset
+// per 1.2mm of wall thickness on a wide cross-section.
 module _glis_xy_section(z_ref, inset, slab_h = 0.05) {
-    sx = 2 * inset * 0.013;
-    sy = 2 * inset * 0.0231;
-    scale([1 - sx, 1 - sy, 1])
-        intersection() {
-            translate([-100, -45, z_ref])
-                cube([200, 90, slab_h]);
-            import("scad tools/infill.stl");
-        }
+    translate([0, 0, z_ref])
+        linear_extrude(height = slab_h)
+            offset(delta = -inset)
+                projection(cut = true)
+                    translate([0, 0, -z_ref])
+                        import("scad tools/infill.stl");
 }
 
-module glis_stack_lip(
-    slices,
-    slice_idx,
-    wall_thickness = 1,
-    height         = 1.0,
-    chamfer        = 0.4
-) {
-    assert(slice_idx >= 0 && slice_idx < slices,
-        str("slice_idx ", slice_idx, " out of range for slices=", slices));
-
-    z0  = slice_idx * (_GLIS_H / slices);
+// Lip/chamfer placed at absolute z. Public wrappers below take slice_idx and
+// resolve z from slices/slice_sizes.
+module _glis_stack_lip_at(z0, wall_thickness, height, chamfer) {
     eps = 0.05;
-    c   = min(chamfer, height - eps);   // can't exceed lip height
-
+    c   = min(chamfer, height - eps);
     hull() {
-        // Top of lip (sits flush against tray base): inset = wall_thickness.
         translate([0, 0, -eps])
             _glis_xy_section(z0, wall_thickness, eps);
-        // Bottom of lip: extra `chamfer` inset for 45-degree print-friendly bevel.
         translate([0, 0, -height])
             _glis_xy_section(z0, wall_thickness + c, eps);
     }
 }
 
-// Reciprocal funnel cut from the interior top rim of a tray so an upper tray's
-// chamfered stack lip self-centres on drop-in. Subtract from the tray body.
-module glis_stack_chamfer(
-    slices,
-    slice_idx,
-    wall_thickness = 1,
-    chamfer        = 0.4
-) {
-    assert(slice_idx >= 0 && slice_idx < slices,
-        str("slice_idx ", slice_idx, " out of range for slices=", slices));
-
-    z_top = (slice_idx + 1) * (_GLIS_H / slices);
+module _glis_stack_chamfer_at(z_top, wall_thickness, chamfer) {
     eps   = 0.05;
     inner = wall_thickness;
-    outer = max(wall_thickness - chamfer, 0);  // wider opening at the rim
-
+    outer = max(wall_thickness - chamfer, 0);
     hull() {
-        // Narrow base of funnel, `chamfer` below the rim: matches inner wall.
         translate([0, 0, -chamfer])
             _glis_xy_section(z_top, inner, eps);
-        // Wide mouth at the rim, with eps overshoot for clean cut.
         translate([0, 0, eps])
             _glis_xy_section(z_top, outer, eps);
     }
+}
+
+module glis_stack_lip(
+    slices         = undef,
+    slice_idx      = 0,
+    slice_sizes    = undef,
+    wall_thickness = 1,
+    height         = 1.0,
+    chamfer        = 0.4
+) {
+    sizes = _glis_resolve_sizes(slices, slice_sizes);
+    assert(slice_idx >= 0 && slice_idx < len(sizes),
+        str("slice_idx ", slice_idx, " out of range for ", len(sizes), " slices"));
+    _glis_stack_lip_at(_glis_z0(sizes, slice_idx), wall_thickness, height, chamfer);
+}
+
+module glis_stack_chamfer(
+    slices         = undef,
+    slice_idx      = 0,
+    slice_sizes    = undef,
+    wall_thickness = 1,
+    chamfer        = 0.4
+) {
+    sizes = _glis_resolve_sizes(slices, slice_sizes);
+    assert(slice_idx >= 0 && slice_idx < len(sizes),
+        str("slice_idx ", slice_idx, " out of range for ", len(sizes), " slices"));
+    z_top = _glis_z0(sizes, slice_idx) + sizes[slice_idx];
+    _glis_stack_chamfer_at(z_top, wall_thickness, chamfer);
 }
 
 // Render a full set of GLIS trays spread out for preview.
@@ -235,20 +262,18 @@ module glis_stack_chamfer(
 //   [slice_idx, x_cuts, y_cuts]
 //   [slice_idx, x_cuts, y_cuts, x_off]
 //   [slice_idx, x_cuts, y_cuts, x_off, y_off]
+//   [slice_idx, x_cuts, y_cuts, x_off, y_off, fill_level]
 // Fields not supplied fall back to the defaults below.
 //
+// Provide either `slices` or `slice_sizes` (per-tray heights, mm or fraction).
+//
 // Usage:
-//   glis_tray_set(3, [[0,2,1],[1,0,0],[2,3,1]]);
-// tray_configs entry format (all fields after slice_idx are optional):
-//   [slice_idx]
-//   [slice_idx, x_cuts]
-//   [slice_idx, x_cuts, y_cuts]
-//   [slice_idx, x_cuts, y_cuts, x_off]
-//   [slice_idx, x_cuts, y_cuts, x_off, y_off]
-//   [slice_idx, x_cuts, y_cuts, x_off, y_off, fill_level]
+//   glis_tray_set(slices=3, tray_configs=[[0,2,1],[1,0,0],[2,3,1]]);
+//   glis_tray_set(slice_sizes=[0.25, 0.25, 0.5], tray_configs=[[0],[1],[2]]);
 module glis_tray_set(
-    slices,
-    tray_configs,
+    slices          = undef,
+    slice_sizes     = undef,
+    tray_configs    = [],
     x_cuts_default  = 0,
     y_cuts_default  = 0,
     x_off_default   = 30,
@@ -260,11 +285,13 @@ module glis_tray_set(
     stack_lip_h     = 1.0,
     stack_chamfer   = 0.4
 ) {
+    eff_slices = slices == undef ? 3 : slices;
     for (i = [0:len(tray_configs)-1]) {
         cfg = tray_configs[i];
         translate([i * spread_x, 0, 0])
             glis_tray(
-                slices          = slices,
+                slices          = eff_slices,
+                slice_sizes     = slice_sizes,
                 slice_idx       = cfg[0],
                 x_cuts          = len(cfg) > 1 ? cfg[1] : x_cuts_default,
                 y_cuts          = len(cfg) > 2 ? cfg[2] : y_cuts_default,
